@@ -1,0 +1,89 @@
+# Test on every OS, build static binaries, and on a collector-v* tag publish them as a GitHub Release
+# with SHA256SUMS. The binaries are not code-signed (see the README).
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ['collector-v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.x' # 1.22's race detector does not link on current macOS (dyld: missing LC_UUID)
+          cache: false
+      - name: gofmt
+        if: runner.os == 'Linux'
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+        if: runner.os != 'Windows'
+      - run: go test -count=1 ./...
+        if: runner.os == 'Windows'
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.x'
+          cache: false
+      - name: Build static binaries
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#collector-}"
+          case "$GITHUB_REF" in refs/tags/collector-v*) ;; *) version="dev-${GITHUB_SHA::7}" ;; esac
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os="${target%/*}"; arch="${target#*/}"; ext=""; [ "$os" = windows ] && ext=".exe"
+            GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=$version" -o "dist/diffed_${os}_${arch}${ext}" .
+          done
+          (cd dist && sha256sum diffed_* > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Smoke test
+        run: ./dist/diffed_linux_amd64 version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diffed-collector
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/collector-v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: diffed-collector
+          path: dist
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd dist && sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" diffed_* SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "diffed collector ${GITHUB_REF_NAME#collector-}" \
+            --notes "Static binaries for Linux, macOS and Windows (amd64 and arm64), with SHA256SUMS. Not code-signed yet: see the README for how to run them on Windows and macOS. Install steps: https://diffed.xyz/collector"
